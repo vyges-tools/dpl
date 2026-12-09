@@ -50,6 +50,19 @@ impl PinModel {
         self.terms.iter().map(|t| by_term.get(t).cloned().unwrap_or_default()).collect()
     }
 
+    /// `PlacementDRC::checkBlockedLayers(cell)` (OpenROAD #12496): at the cell's own DBU lower-left
+    /// `(x, y)`, core-relative, not snapped to the grid — the squares are `gridCovering` of the
+    /// cell's box and the pin shapes sit at `(x, y)`. Before, both came from `gridX`/`gridRoundY`,
+    /// so a fixed block off the site or row grid was tested where it is not.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_at_dbu(&self, grid: &Grid, used_layers: u32, x: i32, y: i32, w: i32, h: i32, orient: &str,
+                        nets: &[String]) -> bool {
+        let (gx0, gy0, gx1, gy1) = grid.covering_rect(x, y, x + w, y + h);
+        crate::drc::check_blocked_layers(gx0 as i32, gx1 as i32, gy0 as i32, gy1 as i32, used_layers, self.pin_layers,
+            &|px, py| grid.pixel(px as i64, py as i64).map(|p| (p.blocked_layers, p.blocked_pin_layers)),
+            &|l| self.hits(grid, l, orient, x, y, nets))
+    }
+
     /// `PlacementDRC::checkBlockedLayers(cell, x, y, orient)` — both stages, at grid square `(gx, gy)`
     /// over `[gx, gx_end) × [gy, gy_end)`, the cell's `used_layers` given.
     #[allow(clippy::too_many_arguments)]
@@ -86,5 +99,25 @@ impl<'a> PinModels<'a> {
             let boundary = if b.len() == 4 { (b[0], b[1], b[2], b[3]) } else { (0, 0, 0, 0) };
             Rc::new(PinModel { shapes, boundary, pin_layers, terms: terms.into_iter().map(|(t, _)| t).collect() })
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Upstream rule (`PlacementDRC::checkBlockedLayers(cell)`, OpenROAD #12496): a placed cell is
+    /// tested at its own DBU lower-left — the squares are `gridCovering` of its box, so a block
+    /// hanging half a site past a site boundary reaches the next column. Snapped to `gridX` and
+    /// sized by `divCeil(width)` it stopped one column short.
+    #[test]
+    fn an_off_site_cell_is_tested_over_the_squares_of_its_box() {
+        let mut g = Grid::uniform_for_test((0, 0, 1000, 200), 100, vec![0, 100, 200]);
+        g.pixel_mut(3, 0).unwrap().blocked_layers = 1 << 2;
+        let m = PinModel { shapes: vec![Vec::new(); 4], boundary: Default::default(), pin_layers: 0, terms: Vec::new() };
+        // x = 150, 200 wide: the box is [150, 350), columns 1..=3.
+        assert!(!m.check_at_dbu(&g, 1 << 2, 150, 0, 200, 100, "R0", &[]), "column 3 holds the stripe");
+        assert!(m.check_at_dbu(&g, 1 << 2, 50, 0, 200, 100, "R0", &[]), "[50, 250) stops at column 2");
+        assert!(m.check_at_dbu(&g, 1 << 3, 150, 0, 200, 100, "R0", &[]), "a layer the cell does not use");
     }
 }

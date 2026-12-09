@@ -198,10 +198,10 @@ pub fn optimize_mirroring_with(db: &mut Db, pdn_aware: bool) -> Result<MirrorRep
             report.edge_spacing_rejected.push(inst.clone());
             continue;
         }
-        // `isBlockedLayersLegal(cell, orient_my)` — `checkBlockedLayers` at `gridX(cell)`,
-        // `gridRoundY(cell)` in the mirrored orientation: both stages, the stripe mask included.
-        let (gx0, gy0, gx1, gy1) = grid.covering(b.0, b.1, b.2, b.3);
-        if !pin_model[i].check(&grid, used[i], gx0 as i32, gx1 as i32, gy0 as i32, gy1 as i32, orient_my, &pin_nets[i]) {
+        // `isBlockedLayersLegal(cell, orient_my)` — `checkBlockedLayers` at the cell's own DBU
+        // lower-left (OpenROAD #12496; before, `gridX`/`gridRoundY`) in the mirrored orientation:
+        // both stages, the stripe mask included.
+        if !pin_model[i].check_at_dbu(&grid, used[i], b.0, b.1, b.2, b.3, orient_my, &pin_nets[i]) {
             report.blocked_layers_rejected.push(inst.clone());
             continue;
         }

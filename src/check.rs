@@ -527,12 +527,11 @@ pub fn check_placement_scoped(db: &Db, disallow_one_site_gaps: bool, padding: &c
             }
 
             let used = used_layers_of(db, name);
-            // The pin stage places the master's pin shapes with its boundary's lower-left at
-            // `gridToDbu(gridX)`, `gridYToDbu(gridRoundY)` in the cell's own orientation
-            // (`cell_edges::transformEdgeRect`), core-relative like the blockages.
+            // At the cell's own DBU lower-left (OpenROAD #12496): the squares of its box and the
+            // pin shapes there, in its own orientation, core-relative like the blockages.
             let model = pin_models.of(db, &master);
             let nets = model.nets_of(db, name);
-            if !model.check(g, used, gx0 as i32, gx1 as i32, gy0 as i32, gy1 as i32, &orients[idx], &nets)
+            if !model.check_at_dbu(g, used, cx, cy, bx.2 as i32, bx.3 as i32, &orients[idx], &nets)
             {
                 out.failures.push(Failure { family: "blocked_layers".into(), cell: name.clone(),
                                             with: None });
