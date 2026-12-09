@@ -383,6 +383,18 @@ pub struct Setup {
     pub rt: crate::improve_run::Runtime,
 }
 
+/// `Opendp::improvePlacement`'s opening, before `importDb`: the report line it always prints, then,
+/// when `odb::WireLengthEvaluator::hpwl` of the block is 0 (no signal net has a terminal box), the
+/// skip line — and nothing else runs, so no DPL-1282/0401 either. Returns the lines and whether the
+/// pass goes on.
+pub fn opening(block_hpwl: i64) -> (Vec<&'static str>, bool) {
+    if block_hpwl == 0 {
+        (vec!["Detailed placement improvement.", "Skipping detailed improvement since hpwl is zero."], false)
+    } else {
+        (vec!["Detailed placement improvement."], true)
+    }
+}
+
 /// `DetailedMgr`'s constructor, `ShiftLegalizer::legalize`, in upstream's call order.
 pub fn setup(db: &Db, padding: &crate::negotiate::Padding) -> Result<Setup, String> {
     setup_with(db, padding, 1, (0, 0))
@@ -1178,6 +1190,15 @@ impl BotTop for (Power, Power) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Upstream rule (`Opendp::improvePlacement`): the banner line is always reported; a block whose
+    /// half-perimeter wirelength is zero is reported as skipped and the pass returns before
+    /// `importDb` (witness: `edge_spacing_cellrow` + `improve_placement` prints only these two).
+    #[test]
+    fn improve_placement_stops_before_import_when_hpwl_is_zero() {
+        assert_eq!(opening(0), (vec!["Detailed placement improvement.", "Skipping detailed improvement since hpwl is zero."], false));
+        assert_eq!(opening(1), (vec!["Detailed placement improvement."], true));
+    }
 
     #[test]
     fn hybrid_designs_skip_pattern_rows_not_tall_rows() {

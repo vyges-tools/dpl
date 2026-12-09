@@ -607,6 +607,24 @@ fn improve_placement(args: &[String]) -> ExitCode {
         Err(e) => { diag!("vyges-dpl: cannot open {path}: {e}"); return ExitCode::from(2); }
     };
     resolve_master_pads(&db, &mut padding, &master_pads);
+    let (opening, go_on) = vyges_dpl::improve::opening(vyges_dpl::report::odb_hpwl(&db));
+    for l in opening {
+        log_line(l);
+    }
+    if !go_on {
+        // ⚠️ Not "improved": the reference ran nothing, and the status says so.
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+            "tool": "vyges-dpl", "command": "improve-placement", "status": "skipped",
+            "reason": "hpwl is zero", "hpwl_before": 0, "hpwl_after": 0, "moved": 0,
+        })).expect("valid JSON"));
+        if let Some(o) = out_odb.as_deref() {
+            if let Err(e) = db.write(o) {
+                diag!("vyges-dpl: cannot write {o}: {e}");
+                return ExitCode::from(2);
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     let mut setup = match vyges_dpl::improve::setup_with(&db, &padding, seed, max_disp) {
         Ok(s) => s,
         Err(e) => { diag!("vyges-dpl: {e}"); return ExitCode::from(1); }
