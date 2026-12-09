@@ -786,6 +786,13 @@ fn legalize(args: &[String]) -> ExitCode {
         }).collect();
         let core = (db.block_get_core_area_x_min() as i64, db.block_get_core_area_y_min() as i64, db.block_get_core_area_x_max() as i64, db.block_get_core_area_y_max() as i64);
         for (id, text) in vyges_dpl::report::header(core, &insts, db.dbu_per_micron() as i64, (opts.max_displacement_x, opts.max_displacement_y), diamond) {
+            // `checkWindowSupply(false)` runs just before the negotiation's DPL-1102.
+            if id == 1102 {
+                match vyges_dpl::place::window_supply_warning(&db, (opts.max_displacement_x, opts.max_displacement_y)) {
+                    Ok(lines) => for l in lines { ref_line_out(l.level, &format!("DPL-{:04}", l.code), l.text) },
+                    Err(e) => { diag!("vyges-dpl: {e}"); return ExitCode::from(2); }
+                }
+            }
             ref_line_out("INFO", &format!("DPL-{id:04}"), text);
         }
     }
@@ -798,6 +805,9 @@ fn legalize(args: &[String]) -> ExitCode {
     // The legalizer's own lines (DPL-1103 on), where `NegotiationLegalizer::legalize` prints them.
     for l in &res.log {
         if l.code == 0 { log_line(&l.text) } else { ref_line_out(l.level, &format!("DPL-{:04}", l.code), l.text.clone()) }
+    }
+    if res.stopped {
+        return ExitCode::from(1);
     }
     let moved = res.placed.iter().filter(|p| p.moved).count();
     // `findDisplacementStats`: each cell's |x − x0| + |y − y0|, x0/y0 read from the database

@@ -49,6 +49,7 @@ pub mod regions;
 pub mod report;
 pub mod supplyvias;
 pub mod viametal;
+pub mod window_supply;
 
 /// This crate's version, as Cargo knows it — the single number the whole suite is released on.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

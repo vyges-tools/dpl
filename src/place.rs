@@ -335,6 +335,9 @@ pub struct Legalized {
     #[serde(skip)]
     pub discarded: Vec<(String, i32, i32)>,
     pub failures: Vec<String>,
+    /// An `ERROR` among [`Legalized::log`] ended the run before any cell was placed.
+    #[serde(skip)]
+    pub stopped: bool,
     pub not_done: Vec<String>,
     /// Instances the MODEL FILTER excluded, counted by `"<master type>/<placement status>"`.
     ///
@@ -406,6 +409,16 @@ pub fn legalize_with(db: &Db, pdn_aware: bool) -> Result<Legalized, String> {
     if !d.groups.is_empty() {
         d.place_groups();
     }
+    // `checkWindowSupply(/*fatal=*/true)` (OpenROAD #12122): the diamond search cannot move a
+    // cell past its window, so a shortfall stops here, before any cell is searched. The caps are
+    // the 500 sites and 100 rows `diamond_search` uses.
+    let lines = d.window_supply_lines((500, 100), db.dbu_per_micron() as f64, true, false);
+    let stop = lines.iter().any(|l| l.level == "ERROR");
+    d.out.log.extend(lines);
+    if stop {
+        d.out.stopped = true;
+        return Ok(d.out);
+    }
     d.place();
     Ok(d.out)
 }
@@ -432,6 +445,12 @@ struct Diamond {
     supply_nets: Vec<Vec<String>>,
     /// Each cell's master.
     masters: Vec<String>,
+    /// Squares a FIXED cell occupies, per row: what `setFixedGridCells` painted, before any
+    /// movable cell is placed. `checkWindowSupply` counts every other valid square outside a
+    /// group as free.
+    fixed_px: Vec<Vec<bool>>,
+    /// Where `placeCell` put each cell, in grid units.
+    at: Vec<Option<(i64, i64)>>,
 }
 
 impl Diamond {
@@ -506,13 +525,18 @@ impl Diamond {
             });
         }
         let index = cells.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect();
+        let fixed_px = (0..grid.row_count as i64)
+            .map(|y| (0..grid.row_site_count as i64).map(|x| grid.pixel(x, y).is_some_and(|p| p.occupied)).collect())
+            .collect();
         // `setUpPlacementGroups`, over the network's cells.
         let groups = crate::regions::placement_groups(db, core, &crate::network::network_insts(db));
+        let cells_len = cells.len();
         let mut d = Diamond {
             grid, out, index, group_of: vec![None; cells.len()], placed: vec![false; cells.len()],
             cells, groups, regions: Default::default(),
             pin: Vec::new(), used: Vec::new(), pin_nets: Vec::new(),
             supply: None, supply_nets: Vec::new(), masters: Vec::new(),
+            fixed_px, at: vec![None; cells_len],
         };
         for (gi, g) in d.groups.iter().enumerate() {
             for n in &g.cells {
@@ -765,7 +789,56 @@ impl Diamond {
             footprint: None,
         });
         self.placed[i] = true;
+        self.at[i] = Some((px, py));
     }
+
+    /// `checkWindowSupply` on this grid ([`crate::window_supply`]): free squares are valid, in no
+    /// group and not under a fixed cell; each movable core cell outside any group counts at its
+    /// `legalGridPt`, except one an earlier step already placed outside its window from there.
+    /// The lines to print; an `ERROR` among them (`fatal`, DPL-1107) stops the run.
+    fn window_supply_lines(&self, max_disp: (i32, i32), dbu: f64, fatal: bool, quiet: bool) -> Vec<LogLine> {
+        let g = &self.grid;
+        let (sc, rc) = (g.row_site_count as i32, g.row_count as i32);
+        let free = |x: i32, y: i32| {
+            g.pixel(x as i64, y as i64).is_some_and(|p| p.is_valid && p.group.is_none())
+                && !self.fixed_px[y as usize][x as usize]
+        };
+        let sw = g.site_width;
+        let mut cells = Vec::new();
+        for (i, m) in self.cells.iter().enumerate() {
+            if self.group_of[i].is_some() {
+                continue;
+            }
+            let (gx, gy) = g.legal_start(m.x, m.y, m.w, m.h);
+            if let Some((px, py)) = self.at[i] {
+                if (px - gx).abs() > max_disp.0 as i64 || (py - gy).abs() > max_disp.1 as i64 {
+                    continue;
+                }
+            }
+            cells.push(crate::window_supply::Demand { gx: gx as i32, gy: gy as i32, width: (m.w + sw - 1) / sw, height: m.h });
+        }
+        let Some((mut s, total)) = crate::window_supply::shortfalls(sc, rc, max_disp.0, max_disp.1, &g.row_y, &free, &cells)
+        else {
+            return Vec::new();
+        };
+        if s.is_empty() {
+            return Vec::new();
+        }
+        crate::window_supply::report(&mut s, total, max_disp.0, max_disp.1, sc, rc, sw, &g.row_y, (g.core.0, g.core.1),
+                                     dbu, fatal, quiet)
+    }
+}
+
+/// `checkWindowSupply(/*fatal=*/false)` as the negotiation path runs it (OpenROAD #12122): after
+/// `initGrid`, `setFixedGridCells` and, with regions, the group pixels; before DPL-1102. The caps
+/// are the command's, 0 on either axis meaning 500 sites and 100 rows.
+pub fn window_supply_warning(db: &Db, max_disp: (i32, i32)) -> Result<Vec<LogLine>, String> {
+    let mut d = Diamond::init(db)?;
+    if !d.groups.is_empty() {
+        d.group_init_pixels();
+    }
+    let caps = if max_disp.0 == 0 || max_disp.1 == 0 { (500, 100) } else { max_disp };
+    Ok(d.window_supply_lines(caps, db.dbu_per_micron() as f64, false, false))
 }
 
 /// `CellPlaceOrderLess` over indices into `cells`.
