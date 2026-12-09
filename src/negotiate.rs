@@ -1318,7 +1318,8 @@ pub fn should_print_iteration(quiet: bool, iter: i32) -> bool {
 
 /// [`run_negotiation`] with `runNegotiation`'s lines: the iteration table (header, a row per
 /// printed iteration, the last row when it was skipped), each phase's convergence, the phase-2
-/// banner, DPL-700 / DPL-702 on a stall and `diamondRecovery`'s count after it.
+/// banner, DPL-700 on a stall in either phase, DPL-703 when phase 2 runs out of iterations
+/// without a stall, and `diamondRecovery`'s count after each.
 ///
 /// `diamond_recovery` returns `(illegal, recovered)`: the illegal active cells it was handed —
 /// counted BEFORE any is moved, as upstream collects them before calling it — and how many it
@@ -1395,12 +1396,10 @@ pub fn run_negotiation_logged<S>(
                     // The warning names the illegal count, which the recovery collects; it is
                     // printed before the recovery's own line.
                     let (illegal, recovered) = diamond_recovery(state);
-                    let text = if phase == 0 {
-                        format!("Negotiation phase 1: violations stuck at {violations} for 3 consecutive iterations.\nUsing old diamond search for {illegal} remaining illegal cells.")
-                    } else {
-                        format!("Negotiation phase 2: violations stuck at {violations} for 3 consecutive iterations. Using diamond search for {illegal} remaining illegal cells.")
-                    };
-                    log.push(LogLine { level: "WARNING", code: if phase == 0 { 700 } else { 702 }, text, quiet: false });
+                    // One message for both phases, DPL-700 with the phase number (OpenROAD #12314;
+                    // before, phase 1 had its own two-line text and phase 2 used DPL-702).
+                    let text = format!("Negotiation phase {}: violations stuck at {violations} for 3 consecutive iterations. Using diamond search for {illegal} remaining illegal cells.", phase + 1);
+                    log.push(LogLine { level: "WARNING", code: 700, text, quiet: false });
                     log.push(LogLine { level: "", code: 0, text: format!("diamond recovery: recovered {recovered}/{illegal} stuck cells."), quiet: false });
                     // ⛔ BREAK, not return. Phase 1 falls through into phase 2; only a phase-2
                     // stall ends the run.
@@ -1421,6 +1420,11 @@ pub fn run_negotiation_logged<S>(
         final_violations = last_violations;
     }
     print_last_if_needed(log, &last, &mut last_printed);
+    // Phase 2 ended on its iteration limit, not a stall: one more diamond recovery over the cells
+    // still illegal, announced by DPL-703 (OpenROAD #12314; before, the run just ended).
+    let (illegal, recovered) = diamond_recovery(state);
+    log.push(LogLine { level: "WARNING", code: 703, text: format!("Negotiation phase 2: iteration limit {max_iter_neg2} reached. Using diamond search for {illegal} remaining illegal cells."), quiet: false });
+    log.push(LogLine { level: "", code: 0, text: format!("diamond recovery: recovered {recovered}/{illegal} stuck cells."), quiet: false });
     let outcome = match stalled_phase_1 {
         // Phase 1 stalled, recovery ran, and phase 2 then used up its iterations without
         // converging. Both facts are reported — the stall is why, the exhaustion is what.
@@ -1575,10 +1579,61 @@ mod tests {
                                    |_| (4, 3), quiet, &mut log);
             let t = texts(&log);
             let w = t.iter().position(|l| l.starts_with("[WARNING DPL-0700]")).unwrap();
-            assert_eq!(t[w], "[WARNING DPL-0700] Negotiation phase 1: violations stuck at 7 for 3 consecutive iterations.\nUsing old diamond search for 4 remaining illegal cells.");
+            assert_eq!(t[w], "[WARNING DPL-0700] Negotiation phase 1: violations stuck at 7 for 3 consecutive iterations. Using diamond search for 4 remaining illegal cells.");
             assert_eq!(t[w + 1], "diamond recovery: recovered 3/4 stuck cells.");
-            if quiet { assert_eq!(t.len(), 2) } else { assert_eq!(t[w - 1], "        4 |          7 |         0 |         0") }
+            // Phase 2 (0 iterations here) then ends on its limit: DPL-703 and one more recovery
+            // (OpenROAD #12314), also not quiet-gated.
+            assert!(t[t.len() - 2].starts_with("[WARNING DPL-0703]"), "{t:?}");
+            if quiet { assert_eq!(t.len(), 4) } else { assert_eq!(t[w - 1], "        4 |          7 |         0 |         0") }
         }
+    }
+
+    /// Upstream rule (`runNegotiation`, OpenROAD #12314): a phase-2 stall is DPL-700 too, with
+    /// the same one-line text as phase 1 and the phase number; DPL-702 is gone.
+    #[test]
+    fn a_phase_two_stall_is_dpl_700() {
+        let mut log = Vec::new();
+        run_negotiation_logged(0, 20, &mut (), |_, _| IterStats { violations: 5, ..Default::default() }, |_| (2, 0), true, &mut log);
+        let t = texts(&log);
+        assert_eq!(t, vec![
+            "[WARNING DPL-0700] Negotiation phase 2: violations stuck at 5 for 3 consecutive iterations. Using diamond search for 2 remaining illegal cells.".to_string(),
+            "diamond recovery: recovered 0/2 stuck cells.".to_string(),
+        ]);
+    }
+
+    /// Upstream rule (`runNegotiation`, OpenROAD #12314): phase 2 ending on its iteration limit
+    /// (no stall) runs one more diamond recovery, announced by DPL-703 with the limit and the
+    /// illegal count; a phase-2 stall does not add it.
+    #[test]
+    fn the_phase_two_iteration_limit_runs_a_recovery() {
+        let mut log = Vec::new();
+        let mut calls = 0;
+        let mut n = 0;
+        run_negotiation_logged(2, 3, &mut calls, |_, _| { n += 1; IterStats { violations: 10 + n, ..Default::default() } },
+                               |c| { *c += 1; (3, 1) }, true, &mut log);
+        assert_eq!(calls, 1, "one recovery, at the limit");
+        assert_eq!(texts(&log), vec![
+            "[WARNING DPL-0703] Negotiation phase 2: iteration limit 3 reached. Using diamond search for 3 remaining illegal cells.".to_string(),
+            "diamond recovery: recovered 1/3 stuck cells.".to_string(),
+        ]);
+        let mut calls = 0;
+        run_negotiation_logged(0, 9, &mut calls, |_, _| IterStats { violations: 4, ..Default::default() }, |c| { *c += 1; (1, 0) }, true, &mut Vec::new());
+        assert_eq!(calls, 1, "a phase-2 stall recovers once and ends; no limit recovery after it");
+    }
+
+    /// Upstream rule (`detailedPlacement`, OpenROAD #12314): after DPL-701 the first ten illegal
+    /// cells are listed as `name (master) at dbu (x, y)`, then how many more there are.
+    #[test]
+    fn non_convergence_lists_ten_illegal_cells() {
+        let cells: Vec<(String, String, i32, i32)> = (0..12).map(|i| (format!("c{i}"), "INV_X1".to_string(), 28000 + i, 28000)).collect();
+        let t = texts(&non_convergence_lines(&cells));
+        assert_eq!(t.len(), 12);
+        assert_eq!(t[0], "[WARNING DPL-0701] NegotiationLegalizer did not fully converge. Violations remain: 12");
+        assert_eq!(t[1], "  c0 (INV_X1) at dbu (28000, 28000)");
+        assert_eq!(t[10], "  c9 (INV_X1) at dbu (28009, 28000)");
+        assert_eq!(t[11], "  ... and 2 more (see -report_file_name).");
+        assert_eq!(texts(&non_convergence_lines(&cells[..3])).len(), 4, "no tail line at ten or fewer");
+        assert_eq!(recovered_after_recheck(2, 0), 2);
     }
 
     /// Rows exactly ONE SITE tall, so `row_disp_in_sites` returns the raw row delta.
@@ -4251,6 +4306,8 @@ pub fn legalize_padded(db: &Db, opts: Options, padding: &Padding) -> Result<Lega
     // 5. Run it. ⚠️ The window is rebuilt per candidate anchor, as upstream does — hoisting it
     //    out of the loop would freeze the reach at the cell's start position.
     // `ngrid = run.grid` hands the grid back after the run; nothing reads it afterwards.
+    // `getIllegalNodes` after the run: every non-fixed cell still illegal, in cell order.
+    let mut illegal_after: Vec<usize> = Vec::new();
     #[allow(unused_assignments)]
     let outcome = if active.is_empty() {
         Outcome::Converged { phase: 1, iter: 0 }
@@ -4459,10 +4516,11 @@ pub fn legalize_padded(db: &Db, opts: Options, padding: &Padding) -> Result<Lega
                 let active = r.active.clone();
                 // The illegal cells upstream collects BEFORE recovering any — the count its
                 // stall warning and its recovery line print.
-                let illegal = {
+                let handed: Vec<usize> = {
                     let ctx = ctx_for!(&mut r.grid);
-                    active.iter().filter(|&&i| !r.cells[i].fixed && !cell_is_legal(&r.cells[i], &ctx)).count()
+                    active.iter().copied().filter(|&i| !r.cells[i].fixed && !cell_is_legal(&r.cells[i], &ctx)).collect()
                 };
+                let illegal = handed.len();
                 for idx in active {
                     let c = r.cells[idx].clone();
                     if c.fixed {
@@ -4507,13 +4565,24 @@ pub fn legalize_padded(db: &Db, opts: Options, padding: &Padding) -> Result<Lega
                     }
                 }
                 if tracing {
-                    eprintln!("diamond recovery: recovered {recovered}/{considered} stuck cells.");
+                    eprintln!("diamond recovery: seated {recovered}/{considered} stuck cells.");
                 }
-                (illegal, recovered)
+                // The count reported is the handed cells that are legal AFTER the pass, not the
+                // ones the search seated: the search reads only the placement grid, so a cell it
+                // seated can still overuse the negotiation grid (OpenROAD #12314).
+                let still_illegal = {
+                    let ctx = ctx_for!(&mut r.grid);
+                    handed.iter().filter(|&&i| !cell_is_legal(&r.cells[i], &ctx)).count()
+                };
+                (illegal, recovered_after_recheck(illegal, still_illegal))
             },
             false,
             &mut out.log,
         );
+        illegal_after = {
+            let ctx = ctx_for!(&mut run.grid);
+            (0..run.cells.len()).filter(|&i| !run.cells[i].fixed && !cell_is_legal(&run.cells[i], &ctx)).collect()
+        };
         cells = run.cells;
         ngrid = run.grid;
         out.total_moves = counts.total_moves;
@@ -4615,19 +4684,43 @@ pub fn legalize_padded(db: &Db, opts: Options, padding: &Padding) -> Result<Lega
         // ℹ️ Upstream WARNS rather than erroring, so this is not an `error`; it is a failed
         // legalization, which is what `failed` means here.
         //
-        // ⬜ **NOT yet reproduced: the per-cell identities.** Upstream names every illegal node;
-        // this records the count only, because the legality context does not outlive the sweep.
-        // The status is the defect; the identities are the refinement.
-        if let Outcome::Exhausted { violations } | Outcome::StalledIntoRecovery { violations, .. } =
-            outcome
-        {
-            out.failures.push(format!(
-                "negotiation did not converge: {violations} cell(s) remain illegal"
-            ));
-        }
+        // ℹ️ The failure and its count follow `numViolations()`, the cells still illegal AFTER
+        // the last recovery — see [`non_convergence_lines`].
     }
     drain_supply(&mut out.log);
+    if !illegal_after.is_empty() {
+        let named: Vec<(String, String, i32, i32)> = illegal_after.iter().map(|&i| {
+            let c = &cells[i];
+            let (x, y) = committed_position(c.x, c.y, sw, &grid.row_y, (core.0, core.1))
+                .unwrap_or((core.0 + c.x * sw, core.1));
+            (c.name.clone(), db.inst_master(&c.name), x, y)
+        }).collect();
+        out.log.extend(non_convergence_lines(&named));
+        out.failures.push(format!(
+            "negotiation did not converge: {} cell(s) remain illegal", illegal_after.len()
+        ));
+    }
     Ok(out)
+}
+
+/// `detailedPlacement` after a negotiation that left cells illegal: DPL-701 with the count, then
+/// (OpenROAD #12314) the first ten of them, `name (master) at dbu (x, y)` in cell order, and how
+/// many more there are. None of it is quiet-gated.
+pub fn non_convergence_lines(illegal: &[(String, String, i32, i32)]) -> Vec<LogLine> {
+    const SHOWN: usize = 10;
+    let mut v = vec![LogLine { level: "WARNING", code: 701, text: format!("NegotiationLegalizer did not fully converge. Violations remain: {}", illegal.len()), quiet: false }];
+    for (name, master, x, y) in illegal.iter().take(SHOWN) {
+        v.push(LogLine { level: "", code: 0, text: format!("  {name} ({master}) at dbu ({x}, {y})"), quiet: false });
+    }
+    if illegal.len() > SHOWN {
+        v.push(LogLine { level: "", code: 0, text: format!("  ... and {} more (see -report_file_name).", illegal.len() - SHOWN), quiet: false });
+    }
+    v
+}
+
+/// `diamondRecovery`'s reported count: the handed cells minus those still illegal after the pass.
+pub fn recovered_after_recheck(handed: usize, still_illegal: usize) -> usize {
+    handed - still_illegal
 }
 
 // ── power-rail alignment, bound to a database ────────────────────────────────────────────────
