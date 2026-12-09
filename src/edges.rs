@@ -18,6 +18,9 @@ pub struct EdgeModel {
     /// Per master: its placement boundary and its typed edges (`makeCellEdgeSpacingTable` +
     /// `addMaster`).
     masters: HashMap<String, (EdgeBox, Vec<(usize, EdgeBox)>)>,
+    /// DPL-1282/1283 raised while the masters were read (OpenROAD #12448), `(code, text)` in
+    /// emission order — upstream raises them inside `importDb`, so once per command.
+    pub warnings: Vec<(u16, String)>,
 }
 
 impl EdgeModel {
@@ -25,7 +28,8 @@ impl EdgeModel {
     /// master is read.
     pub fn build<'a>(db: &Db, grid: &Grid, masters: impl Iterator<Item = &'a str>) -> EdgeModel {
         let table = EdgeSpacingTable::build(&db.tech_cell_edge_spacing().unwrap_or_default());
-        let mut out = EdgeModel { table, masters: HashMap::new() };
+        let mut out = EdgeModel { table, masters: HashMap::new(), warnings: Vec::new() };
+        let mut units = crate::drc::CellRowUnits::default();
         if out.table.is_empty() {
             return out;
         }
@@ -35,9 +39,10 @@ impl EdgeModel {
             }
             let b = db.master_placement_boundary(m).unwrap_or_default();
             let bbox = if b.len() == 4 { (b[0], b[1], b[2], b[3]) } else { (0, 0, 0, 0) };
-            let rows = grid.grid_height(db.master_get_height(m) as i32,
-                                        db.row_pattern(&db.master_get_site(m)).map_or(0, |p| p.len()));
             let spacer = crate::drc::is_core_spacer(&db.master_get_type(m).unwrap_or_default());
+            // ⚠️ `addMaster` returns for a CORE_SPACER before the row count is taken, so a filler
+            // never triggers the CELLROW inference or its warnings.
+            let rows = if spacer { 1 } else { units.rows(db, grid, m, bbox.3 - bbox.1, &mut out.warnings) };
             let lef = db.master_edge_types(m).unwrap_or_default();
             let edges = crate::drc::master_edges(bbox, &lef, rows, &out.table, spacer);
             out.masters.insert(m.to_string(), (bbox, edges));

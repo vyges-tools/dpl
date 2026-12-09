@@ -986,6 +986,9 @@ fn check(args: &[String]) -> ExitCode {
     resolve_master_pads(&db, &mut padding, &master_pads);
     let scope = vyges_dpl::check::Scope::from_flags(only_fixed, only_placeable);
     let report = vyges_dpl::check::check_placement_scoped(&db, !db.has_one_site_master(), &padding, pdn_aware, scope);
+    for (code, text) in &report.warnings {
+        ref_line!("WARNING", &format!("DPL-{code:04}"), "{text}");
+    }
     // ⛔ `vacuous` is reserved across this suite: a run that examined no cell must not report
     // clean. A design with no instances is not a legal placement, it is an absent one.
     let status = if report.cells_checked == 0 {

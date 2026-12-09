@@ -4047,6 +4047,10 @@ pub fn legalize_padded(db: &Db, opts: Options, padding: &Padding) -> Result<Lega
     let edge_table = crate::drc::EdgeSpacingTable::build(&db.tech_cell_edge_spacing().unwrap_or_default());
     let mut master_edge_list: std::collections::HashMap<String, (crate::drc::EdgeBox, Vec<(usize, crate::drc::EdgeBox)>)> =
         std::collections::HashMap::new();
+    // DPL-1282/1283 (OpenROAD #12448): the CELLROW unit per library, inferred while masters are
+    // read; upstream warns from `importDb`, ahead of everything the legalizer logs.
+    let mut cell_row_units = crate::drc::CellRowUnits::default();
+    let mut cell_row_warnings: Vec<(u16, String)> = Vec::new();
     if !edge_table.is_empty() {
         for m in masters.iter().chain(fixed_edge_at.iter().map(|f| &f.0)) {
             if master_edge_list.contains_key(m) {
@@ -4054,13 +4058,15 @@ pub fn legalize_padded(db: &Db, opts: Options, padding: &Padding) -> Result<Lega
             }
             let b = db.master_placement_boundary(m).unwrap_or_default();
             let bbox = if b.len() == 4 { (b[0], b[1], b[2], b[3]) } else { (0, 0, 0, 0) };
-            let rows = grid.grid_height(db.master_get_height(m) as i32,
-                                        db.row_pattern(&db.master_get_site(m)).map_or(0, |p| p.len()));
             let spacer = crate::drc::is_core_spacer(&db.master_get_type(m).unwrap_or_default());
+            let rows = if spacer { 1 } else { cell_row_units.rows(db, &grid, m, bbox.3 - bbox.1, &mut cell_row_warnings) };
             let lef = db.master_edge_types(m).unwrap_or_default();
             master_edge_list.insert(m.clone(), (bbox, crate::drc::master_edges(bbox, &lef, rows, &edge_table, spacer)));
         }
     }
+    // Ahead of every line `legalize` itself logs: they belong to the `importDb` before it.
+    out.log.splice(0..0, cell_row_warnings.into_iter()
+        .map(|(code, text)| LogLine { level: "WARNING", code, text, quiet: false }));
     let n_movable = masters.len();
     // An occupant's edges where it now sits: a movable cell at its painted square, oriented by the
     // row's site there (`syncCellToDplGrid`), else by its own; a fixed cell where the DEF put it.

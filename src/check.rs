@@ -56,6 +56,10 @@ pub struct Report {
     /// completely" is the failure this field exists to prevent.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub limitations: Vec<String>,
+    /// Reference warnings raised while the network was read, `(DPL code, text)` in order — today
+    /// DPL-1282/1283 from the CELLROW unit inference (OpenROAD #12448).
+    #[serde(skip)]
+    pub warnings: Vec<(u16, String)>,
 }
 
 impl Report {
@@ -304,6 +308,9 @@ pub fn check_placement_scoped(db: &Db, disallow_one_site_gaps: bool, padding: &c
     // `None` exactly when no grid could be built — and then no `PlacementDRC` rule runs at all.
     let edge_model = grid.as_ref().ok()
         .map(|g| crate::edges::EdgeModel::build(db, g, inst_masters.iter().map(String::as_str)));
+    if let Some(em) = &edge_model {
+        out.warnings.extend(em.warnings.iter().cloned());
+    }
     let orients: Vec<String> = boxes.iter().map(|(n, _, _)| db.inst_get_orient(n)).collect();
 
     // `checkRowPowerCompatible`'s model, as the legalizer builds it.

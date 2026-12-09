@@ -556,6 +556,111 @@ pub fn master_edges(
     out
 }
 
+/// The CELLROW count a master's LEF58 edges declare — the highest `CELLROW`, or `HALFROW` taken as
+/// whole rows rounded UP (`HALFROW 3` reaches into row 2). Unset fields are `-1` and count as 0.
+pub fn max_declared_cell_row(lef_edges: &[(String, i32, i32, i32, i32, i32)]) -> i32 {
+    lef_edges.iter().fold(0, |acc, (_, _, cell_row, half_row, _, _)| acc.max(*cell_row).max((half_row + 1) / 2))
+}
+
+/// `Network::getCellRowUnit` (OpenROAD #12448) — the height in DBU of ONE `CELLROW` for a library,
+/// or 0 for "count rows on the grid as before".
+///
+/// Rules, paraphrased from upstream:
+/// - 0 when the floorplan has hybrid rows, or at most one distinct row-site height (non-ROWPATTERN
+///   sites only) — a single-height design is untouched by the inference.
+/// - Each master whose site has no ROWPATTERN and whose edges declare **at least two** rows
+///   ([`max_declared_cell_row`]) proposes `dy / rows` when that divides exactly; `CELLROW 1` is
+///   ambiguous (half-height cell or a partially declared tall one) and proposes nothing.
+/// - A proposal counts only if it equals a row-site height of the floorplan; the unit is the
+///   SMALLEST counted proposal, 0 if none.
+///
+/// `masters` is `(site has a ROWPATTERN, declared rows, placement-boundary dy)` per master of the
+/// library; order does not matter (a minimum).
+pub fn infer_cell_row_unit(masters: impl IntoIterator<Item = (bool, i32, i32)>,
+                           row_site_heights: &std::collections::BTreeSet<i32>, hybrid_rows: bool) -> i32 {
+    if hybrid_rows || row_site_heights.len() <= 1 {
+        return 0;
+    }
+    let mut unit = 0;
+    for (row_pattern, rows, dy) in masters {
+        if row_pattern || rows < 2 || dy <= 0 || dy % rows != 0 {
+            continue;
+        }
+        let candidate = dy / rows;
+        if row_site_heights.contains(&candidate) {
+            unit = if unit == 0 { candidate } else { unit.min(candidate) };
+        }
+    }
+    unit
+}
+
+/// `addMaster`'s row count for the CELLROW/HALFROW narrowing (OpenROAD #12448): `master_dy / unit`
+/// when a unit was inferred and divides the master exactly, else the grid's count.
+///
+/// ⚠️ The one exception: the unit would make a master ONE row while the grid counts more and the
+/// master is taller than its own site — then the grid count stands and DPL-1283 is warned (the
+/// bool). A master on a ROWPATTERN site passes `unit = 0`.
+pub fn edge_num_rows(grid_rows: i32, unit: i32, master_dy: i32, master_site_height: Option<i32>) -> (i32, bool) {
+    if unit <= 0 || master_dy <= 0 || master_dy % unit != 0 {
+        return (grid_rows, false);
+    }
+    let inferred = master_dy / unit;
+    if inferred == 1 && grid_rows > 1 && master_site_height.is_some_and(|h| h < master_dy) {
+        return (grid_rows, true);
+    }
+    (inferred, false)
+}
+
+/// The per-library CELLROW units of one network build (`Network::lib_cell_row_unit_`, cleared with
+/// the network: upstream re-infers — and re-warns — on every `importDb`).
+#[derive(Default)]
+pub struct CellRowUnits {
+    by_lib: std::collections::HashMap<String, i32>,
+}
+
+impl CellRowUnits {
+    /// The rows [`master_edges`] narrows by, for master `m` — the grid count overridden by the
+    /// library's CELLROW unit. Warnings (DPL-1282 once per library, DPL-1283 per master) are
+    /// appended to `warn` as `(code, text)`, in the order upstream emits them.
+    pub fn rows(&mut self, db: &vyges_opendb::Db, grid: &crate::grid::Grid, m: &str, master_dy: i32,
+                warn: &mut Vec<(u16, String)>) -> i32 {
+        let site = db.master_get_site(m);
+        let site_row_pattern = !site.is_empty() && db.site_has_row_pattern(&site);
+        let grid_rows = grid.grid_height(db.master_get_height(m) as i32,
+                                         db.row_pattern(&site).map_or(0, |p| p.len()));
+        let unit = if site_row_pattern { 0 } else { self.unit(db, grid, &db.master_get_lib(m), warn) };
+        let site_h = (!site.is_empty()).then(|| db.site_get_height(&site));
+        let (rows, fallback) = edge_num_rows(grid_rows, unit, master_dy, site_h);
+        if fallback {
+            warn.push((1283, format!(
+                "Inferred CELLROW height ({unit} DBU) yields 1 row for multi-row master {m} (grid height {grid_rows}); falling back to grid row count.")));
+        }
+        rows
+    }
+
+    fn unit(&mut self, db: &vyges_opendb::Db, grid: &crate::grid::Grid, lib: &str, warn: &mut Vec<(u16, String)>) -> i32 {
+        if let Some(&u) = self.by_lib.get(lib) {
+            return u;
+        }
+        let masters = db.lib_get_masters(lib).into_iter().map(|m| {
+            let site = db.master_get_site(&m);
+            let rp = !site.is_empty() && db.site_has_row_pattern(&site);
+            let b = db.master_placement_boundary(&m).unwrap_or_default();
+            let dy = if b.len() == 4 { b[3] - b[1] } else { 0 };
+            (rp, max_declared_cell_row(&db.master_edge_types(&m).unwrap_or_default()), dy)
+        });
+        let unit = infer_cell_row_unit(masters, grid.row_site_heights(), grid.has_hybrid_rows());
+        if unit > 0 {
+            if let Some(h) = grid.uniform_row_height().filter(|&h| h != unit) {
+                warn.push((1282, format!(
+                    "Library {lib} inferred CELLROW height ({unit} DBU) differs from grid row height ({h} DBU); using {unit} DBU for CELLROW/HALFROW edges.")));
+            }
+        }
+        self.by_lib.insert(lib.to_string(), unit);
+        unit
+    }
+}
+
 /// `dbTransform(orient).apply(point)`.
 pub fn orient_apply(orient: &str, (x, y): (i32, i32)) -> (i32, i32) {
     match orient {
@@ -648,6 +753,76 @@ pub fn check_edge_spacing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── CELLROW unit per library (OpenROAD #12448, port of dpl_test.cc
+    //    `CellRowUnitUniformPartialHalfRowAndFallback`, pure-function level) ───────────────────
+    //
+    // Upstream rule: on a floorplan with several non-ROWPATTERN row-site heights (and no hybrid
+    // rows) the CELLROW/HALFROW narrowing counts a master's rows in the library's inferred CELLROW
+    // unit, not in the smallest grid row. Before the change every master's rows were the grid's.
+
+    const R: i32 = 2800; // the gtest's kRowHeight
+
+    fn e2_right(cell_row: i32, half_row: i32) -> Vec<(String, i32, i32, i32, i32, i32)> {
+        vec![("E2".into(), EDGE_RIGHT, cell_row, half_row, -1, -1)]
+    }
+
+    /// The RIGHT edge box of a master of height `dy` whose LEF declares `lef`, narrowed by `rows`.
+    fn right_edge(dy: i32, lef: &[(String, i32, i32, i32, i32, i32)], rows: i32) -> EdgeBox {
+        let table = EdgeSpacingTable::build(&[("E2".into(), "E2".into(), 1000, false, false)]);
+        master_edges((0, 0, 760, dy), lef, rows, &table, false)[0].1
+    }
+
+    #[test]
+    fn cell_row_unit_needs_two_declared_rows_and_a_matching_row_height() {
+        let heights = std::collections::BTreeSet::from([R / 2, R, 2 * R]);
+        // Case 1 of the gtest: the only tall master declares CELLROW 1 — ambiguous, no unit, so
+        // the grid count stands (2 rows of R) and CELLROW 1 is the bottom row.
+        let u = infer_cell_row_unit([(false, max_declared_cell_row(&e2_right(1, -1)), 2 * R),
+                                     (false, 0, R)], &std::collections::BTreeSet::from([R, 2 * R]), false);
+        assert_eq!(u, 0);
+        assert_eq!(edge_num_rows(2, u, 2 * R, Some(2 * R)), (2, false));
+        assert_eq!(right_edge(2 * R, &e2_right(1, -1), 2), (760, 0, 760, R));
+        // Case 2: HALFROW 3 declares 2 rows → 2R / 2 = R, a row height of the floorplan → unit R.
+        assert_eq!(max_declared_cell_row(&e2_right(-1, 3)), 2);
+        let mixed = [(false, 1, R / 2), (false, 0, R / 2), (false, 1, 2 * R), (false, 2, 2 * R), (false, 1, 3 * R / 2)];
+        assert_eq!(infer_cell_row_unit(mixed, &heights, false), R);
+        // The smallest qualifying candidate wins; one not equal to a row height is ignored.
+        assert_eq!(infer_cell_row_unit([(false, 2, 4 * R), (false, 2, 2 * R)], &heights, false), R);
+        assert_eq!(infer_cell_row_unit([(false, 3, 2 * R)], &heights, false), 0, "2R/3 is no row height");
+        // ROWPATTERN-site masters, hybrid rows, and a single row height all disable it.
+        assert_eq!(infer_cell_row_unit([(true, 2, 2 * R)], &heights, false), 0);
+        assert_eq!(infer_cell_row_unit([(false, 2, 2 * R)], &heights, true), 0);
+        assert_eq!(infer_cell_row_unit([(false, 2, 2 * R)], &std::collections::BTreeSet::from([R]), false), 0);
+    }
+
+    #[test]
+    fn halfrow_and_cellrow_edges_are_cut_in_the_library_unit() {
+        // Floorplan rows R/2, R, 2R: the grid row is R/2, the mixed library's unit R.
+        let unit = R;
+        // HALFROW 3 of a 2R master: 2 rows of R, half-row R/2 → [R, 3R/2]. With the grid's 4 rows
+        // (the old count) it was [R/2, 3R/4] — the gtest's violates(m_hr, …, 0/R) flips.
+        let (rows, warn) = edge_num_rows(4, unit, 2 * R, Some(2 * R));
+        assert_eq!((rows, warn), (2, false));
+        assert_eq!(right_edge(2 * R, &e2_right(-1, 3), rows), (760, R, 760, 3 * R / 2));
+        assert_ne!(right_edge(2 * R, &e2_right(-1, 3), 4), (760, R, 760, 3 * R / 2), "old count");
+        // CELLROW 1 of a 2R master: the bottom R.
+        assert_eq!(right_edge(2 * R, &e2_right(1, -1), 2), (760, 0, 760, R));
+        // Not divisible by the unit (R/2 and 3R/2 masters): the grid count, as before.
+        assert_eq!(edge_num_rows(1, unit, R / 2, Some(R / 2)), (1, false));
+        assert_eq!(edge_num_rows(3, unit, 3 * R / 2, Some(R / 2)), (3, false));
+        assert_eq!(right_edge(3 * R / 2, &e2_right(1, -1), 3), (760, 0, 760, R / 2));
+    }
+
+    #[test]
+    fn a_unit_giving_one_row_to_a_multi_row_master_falls_back_with_dpl_1283() {
+        // Unit R, an R-tall master on an R/2 site: the grid counts 2, the unit 1 — grid wins, warned.
+        assert_eq!(edge_num_rows(2, R, R, Some(R / 2)), (2, true));
+        // Its own site as tall as itself: a genuine one-row master, no fallback.
+        assert_eq!(edge_num_rows(2, R, R, Some(R)), (1, false));
+        // No site at all: no fallback either.
+        assert_eq!(edge_num_rows(2, R, R, None), (1, false));
+    }
 
     #[test]
     fn edges_meeting_only_at_a_corner_are_not_compared() {

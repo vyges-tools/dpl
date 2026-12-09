@@ -109,6 +109,11 @@ pub struct Grid {
     /// ⛔ Kept because `uniform_row_height_` is derived from SITE heights, not from the spacing
     /// between grid-row boundaries. The two are different questions and give different answers.
     site_heights: Vec<i32>,
+    /// `Grid::row_site_heights_` (OpenROAD #12448): the distinct SITE heights of the rows whose site
+    /// has no ROWPATTERN. Read only by the CELLROW unit inference ([`crate::drc::CellRowUnits`]).
+    row_site_heights: BTreeSet<i32>,
+    /// `Grid::has_hybrid_rows_` — some row's site is hybrid.
+    has_hybrid_rows: bool,
 }
 
 /// One fixed network node, as `pointOffMacro` reads it: `Node::isBlock`, and its core-relative
@@ -216,6 +221,8 @@ impl Grid {
         // Rows, PAD class excluded, in core-relative coordinates.
         let mut rows = Vec::new();
         let mut site_width = 0i32;
+        let mut row_site_heights = BTreeSet::new();
+        let mut has_hybrid_rows = false;
         for i in 0..db.num_rows().unwrap_or(0) {
             let Ok(Some((bbox, site, orient))) = db.nth_row(i) else { continue };
             // ⛔ "dpl doesn't deal with pads" — Grid::visitDbRows.
@@ -233,6 +240,10 @@ impl Grid {
             let name = db.nth_row_name(i).unwrap_or_default();
             let count = db.row_get_site_count(&name).max(0) as usize;
             let h = db.site_get_height(&site);
+            has_hybrid_rows |= db.site_is_hybrid(&site);
+            if !db.site_has_row_pattern(&site) {
+                row_site_heights.insert(h);
+            }
             rows.push((bbox[0] - core.0, bbox[1] - core.1, count, site, orient, h));
         }
         if rows.is_empty() {
@@ -276,7 +287,7 @@ impl Grid {
 
         let mut g = Grid { core, site_width, row_count, row_site_count, pixels, row_sites, row_y,
                            row_orient, blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
-                           site_heights: rows.iter().map(|r| r.5).collect() };
+                           site_heights: rows.iter().map(|r| r.5).collect(), row_site_heights, has_hybrid_rows };
         g.mark_blocked(db);
         g.mark_blocked_layers(db);
         Ok(g)
@@ -468,6 +479,8 @@ impl Grid {
             row_orient: vec!["R0".to_string(); rows],
             blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: vec![row_y[1] - row_y[0]],
+            row_site_heights: BTreeSet::from([row_y[1] - row_y[0]]),
+            has_hybrid_rows: false,
             row_y,
         }
     }
@@ -890,6 +903,16 @@ impl Grid {
         }
     }
 
+    /// `Grid::getRowSiteHeights` — see the field.
+    pub fn row_site_heights(&self) -> &BTreeSet<i32> {
+        &self.row_site_heights
+    }
+
+    /// `Grid::hasHybridRows`.
+    pub fn has_hybrid_rows(&self) -> bool {
+        self.has_hybrid_rows
+    }
+
     /// `Grid::uniform_row_height_` — the row height the design reduces to, if it has one.
     ///
     /// ⛔ **NOT "every row is the same height".** Upstream folds the row SITE heights pairwise:
@@ -1000,6 +1023,8 @@ mod padding_paint_tests {
             row_orient: vec!["R0".to_string()],
             blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: vec![10],
+            row_site_heights: Default::default(),
+            has_hybrid_rows: false,
         }
     }
 
@@ -1065,6 +1090,8 @@ mod grid_height_tests {
             row_orient: vec!["R0".to_string(); rows],
             blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: vec![pitch; rows],
+            row_site_heights: Default::default(),
+            has_hybrid_rows: false,
         }
     }
 
@@ -1167,6 +1194,8 @@ mod site_orientation_tests {
             row_orient: vec!["N".to_string()],
             blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: vec![10],
+            row_site_heights: Default::default(),
+            has_hybrid_rows: false,
         }
     }
 
@@ -1221,6 +1250,8 @@ mod uniform_row_height_tests {
             row_sites: vec![vec![]], row_y: vec![0, 10],
             row_orient: vec!["R0".to_string()], blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: hs,
+            row_site_heights: Default::default(),
+            has_hybrid_rows: false,
         }
     }
 
