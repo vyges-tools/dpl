@@ -32,6 +32,8 @@ pub struct MirrorReport {
     /// only). Upstream keeps no counter for these; the list is ours.
     pub fixed_supply_vias_rejected: Vec<String>,
     pub candidates: usize,
+    /// DPL-1282/1283 raised by `importDb` before the pass (OpenROAD #12448), `(code, text)`.
+    pub warnings: Vec<(u16, String)>,
 }
 
 /// One net's box, as `NetBox` holds it.
@@ -177,7 +179,7 @@ pub fn optimize_mirroring_with(db: &mut Db, pdn_aware: bool) -> Result<MirrorRep
     sorted.sort_by(|a, b| boxes[*b].hpwl.cmp(&boxes[*a].hpwl));
 
     let candidates = find_mirror_candidates(db, &sorted, &boxes);
-    let mut report = MirrorReport { candidates: candidates.len(), ..Default::default() };
+    let mut report = MirrorReport { candidates: candidates.len(), warnings: edges.warnings.clone(), ..Default::default() };
 
     // `mirrorCandidates`.
     for inst in &candidates {

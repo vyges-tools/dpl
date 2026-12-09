@@ -522,6 +522,9 @@ fn optimize_mirroring(args: &[String]) -> ExitCode {
         Ok(r) => r,
         Err(e) => { diag!("vyges-dpl: {e}"); return ExitCode::from(1); }
     };
+    for (code, text) in &rep.warnings {
+        ref_line!("WARNING", &format!("DPL-{code:04}"), "{text}");
+    }
     if !rep.mirrored.is_empty() {
         ref_line!("INFO", "DPL-0020", "Mirrored {} instances", rep.mirrored.len());
     }
