@@ -247,7 +247,12 @@ pub fn check_placement_scoped(db: &Db, disallow_one_site_gaps: bool, padding: &c
         crate::negotiate::status_is_fixed(&db.inst_get_placement_status(i)) || is_block(i)
     };
     // A fixed-only run imports no movable cell at all (`createNetwork(fixed_only)`).
-    let insts: Vec<String> = crate::network::network_insts(db)
+    let network = crate::network::network_insts(db);
+    // ⚠️ `createNetwork` registers EVERY network instance's master before the `-fixed` skip, so the
+    // CELLROW unit inference (OpenROAD #12448) and its DPL-1282/1283 see the movable cells' masters
+    // even on a fixed-only check.
+    let network_masters: Vec<String> = network.iter().map(|i| db.inst_master(i)).collect();
+    let insts: Vec<String> = network
         .into_iter()
         .filter(|i| !scope.fixed_only() || node_fixed(i))
         .collect();
@@ -307,7 +312,7 @@ pub fn check_placement_scoped(db: &Db, disallow_one_site_gaps: bool, padding: &c
     let inst_masters: Vec<String> = boxes.iter().map(|(n, _, _)| db.inst_master(n)).collect();
     // `None` exactly when no grid could be built — and then no `PlacementDRC` rule runs at all.
     let edge_model = grid.as_ref().ok()
-        .map(|g| crate::edges::EdgeModel::build(db, g, inst_masters.iter().map(String::as_str)));
+        .map(|g| crate::edges::EdgeModel::build(db, g, network_masters.iter().map(String::as_str)));
     if let Some(em) = &edge_model {
         out.warnings.extend(em.warnings.iter().cloned());
     }
