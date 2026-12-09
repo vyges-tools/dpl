@@ -421,6 +421,11 @@ pub fn setup_with(db: &Db, padding: &crate::negotiate::Padding, seed: u32, max_d
         cells_in_seg: Vec::new(), cell_segs: Vec::new(), checks: Checks::default(),
         movement: (0, 0), displaced: false, log: vyges_events::logger::Logger::new(), rt,
     };
+    // DPL-1282/1283 (OpenROAD #12448) come from `importDb`, the first thing `improvePlacement` does
+    // after its banner — ahead of every line the improver logs.
+    for (code, text) in s.rt.edge_model.warnings.clone() {
+        s.log.warn("DPL", code, text);
+    }
     s.cell_segs = vec![Vec::new(); s.nodes.len()];
     // The node orients, then `initGrid` + `setFixedGridCells`, then the manager's constructor.
     crate::improve_run::adopt_inst_orients(&mut s, db);
