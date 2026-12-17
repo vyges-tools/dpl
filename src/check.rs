@@ -362,7 +362,7 @@ pub fn check_placement_scoped(db: &Db, disallow_one_site_gaps: bool, padding: &c
         None
     };
     if let Some(g) = drc_grid.as_ref() {
-        let n: usize = g.pin_blockages.iter().map(Vec::len).sum();
+        let n: usize = g.pin_blockages.iter().map(crate::grid::PinBlockages::len).sum();
         if n > 0 {
             out.limitations.push(format!(
                 "blocked_layers: {n} power via/patch blockage(s) outside the stripes on M1-M3, each \

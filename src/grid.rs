@@ -103,7 +103,7 @@ pub struct Grid {
     ///
     /// 🔑 Each carries the SPECIAL NET whose metal it is (upstream `102fa081cbd`, at `4155ac3`):
     /// a pin connected to that same net may touch it — it is the pin's own power, not a short.
-    pub pin_blockages: Vec<Vec<(crate::drc::EdgeBox, String)>>,
+    pub pin_blockages: Vec<PinBlockages>,
     /// The SITE height of every row in the block, in the order the rows were read.
     ///
     /// ⛔ Kept because `uniform_row_height_` is derived from SITE heights, not from the spacing
@@ -114,6 +114,66 @@ pub struct Grid {
     row_site_heights: BTreeSet<i32>,
     /// `Grid::has_hybrid_rows_` — some row's site is hybrid.
     has_hybrid_rows: bool,
+}
+
+/// One level's pin blockages, found by place. The reference holds them in an R-tree
+/// (`Grid::NetRectTree`) and asks only whether ANY blockage passes, so no order of the answers is
+/// visible and buckets of [`PinBlockages::PITCH`] serve as well. A list scan cost every via of the
+/// level per pin shape per candidate place: a legalization of 70k cells took most of an hour.
+#[derive(Debug, Clone, Default)]
+pub struct PinBlockages {
+    rects: Vec<(crate::drc::EdgeBox, String)>,
+    /// Bucket -> the rectangles (by index) that reach into it.
+    buckets: std::collections::HashMap<(i32, i32), Vec<u32>>,
+    /// The rectangles over more than [`PinBlockages::WIDE`] buckets: asked every time.
+    wide: Vec<u32>,
+}
+
+impl PinBlockages {
+    const PITCH: i32 = 1024;
+    const WIDE: i64 = 256;
+
+    /// The buckets a CLOSED rectangle reaches into, as inclusive `(x0, y0, x1, y1)`.
+    fn span(r: crate::drc::EdgeBox) -> (i32, i32, i32, i32) {
+        let b = |v: i32| v.div_euclid(Self::PITCH);
+        (b(r.0), b(r.1), b(r.2), b(r.3))
+    }
+
+    pub fn push(&mut self, rect: (crate::drc::EdgeBox, String)) {
+        let i = u32::try_from(self.rects.len()).expect("fewer than 2^32 blockages");
+        let (x0, y0, x1, y1) = Self::span(rect.0);
+        if (i64::from(x1) - i64::from(x0) + 1) * (i64::from(y1) - i64::from(y0) + 1) > Self::WIDE {
+            self.wide.push(i);
+        } else {
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    self.buckets.entry((x, y)).or_default().push(i);
+                }
+            }
+        }
+        self.rects.push(rect);
+    }
+
+    pub fn len(&self) -> usize {
+        self.rects.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    /// Whether `rect` touches (closed test) a blockage of another net than `pin_net`.
+    pub fn touches_other_net(&self, rect: crate::drc::EdgeBox, pin_net: &str) -> bool {
+        let hit = |&i: &u32| {
+            let (b, net) = &self.rects[i as usize];
+            crate::drc::rects_touch(*b, rect) && net != pin_net
+        };
+        if self.rects.is_empty() {
+            return false;
+        }
+        let (x0, y0, x1, y1) = Self::span(rect);
+        self.wide.iter().any(hit) || (x0..=x1).any(|x| (y0..=y1).any(|y| self.buckets.get(&(x, y)).is_some_and(|v| v.iter().any(hit))))
+    }
 }
 
 /// One fixed network node, as `pointOffMacro` reads it: `Node::isBlock`, and its core-relative
@@ -286,7 +346,7 @@ impl Grid {
         }
 
         let mut g = Grid { core, site_width, row_count, row_site_count, pixels, row_sites, row_y,
-                           row_orient, blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
+                           row_orient, blocked_layers_populated: false, pin_blockages: vec![crate::grid::PinBlockages::default(); crate::drc::MAX_PIN_LEVEL as usize + 1],
                            site_heights: rows.iter().map(|r| r.5).collect(), row_site_heights, has_hybrid_rows };
         g.mark_blocked(db);
         g.mark_blocked_layers(db);
@@ -437,9 +497,7 @@ impl Grid {
     /// blockage on `level` that is NOT `pin_net`'s own metal? `pin_net` is the pin's net, `""` for
     /// none (a pin on no net is exempt from nothing).
     pub fn overlaps_pin_blockage(&self, level: usize, rect: crate::drc::EdgeBox, pin_net: &str) -> bool {
-        self.pin_blockages.get(level).is_some_and(|v| {
-            v.iter().any(|(b, net)| net != pin_net && crate::drc::rects_touch(*b, rect))
-        })
+        self.pin_blockages.get(level).is_some_and(|v| v.touches_other_net(rect, pin_net))
     }
 
     /// Whether `blocked_layers` was actually populated, and from how many squares.
@@ -477,7 +535,7 @@ impl Grid {
             pixels: vec![vec![Pixel { is_valid: true, ..Default::default() }; sites]; rows],
             row_sites: vec![vec![(0, sites, "S".to_string(), "R0".to_string())]; rows],
             row_orient: vec!["R0".to_string(); rows],
-            blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
+            blocked_layers_populated: false, pin_blockages: vec![crate::grid::PinBlockages::default(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: vec![row_y[1] - row_y[0]],
             row_site_heights: BTreeSet::from([row_y[1] - row_y[0]]),
             has_hybrid_rows: false,
@@ -1021,7 +1079,7 @@ mod padding_paint_tests {
             row_sites: vec![vec![(0, w, "S".to_string(), "R0".to_string())]],
             row_y: vec![0, 10],
             row_orient: vec!["R0".to_string()],
-            blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
+            blocked_layers_populated: false, pin_blockages: vec![crate::grid::PinBlockages::default(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: vec![10],
             row_site_heights: Default::default(),
             has_hybrid_rows: false,
@@ -1088,7 +1146,7 @@ mod grid_height_tests {
             row_sites: vec![vec![(0, 10, "S".to_string(), "R0".to_string())]; rows],
             row_y: (0..=rows).map(|i| i as i32 * pitch).collect(),
             row_orient: vec!["R0".to_string(); rows],
-            blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
+            blocked_layers_populated: false, pin_blockages: vec![crate::grid::PinBlockages::default(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: vec![pitch; rows],
             row_site_heights: Default::default(),
             has_hybrid_rows: false,
@@ -1192,7 +1250,7 @@ mod site_orientation_tests {
             // ⚠️ The row-level value is the LAST one parsed — which is what the old lookup
             // returned for every master in the row.
             row_orient: vec!["N".to_string()],
-            blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
+            blocked_layers_populated: false, pin_blockages: vec![crate::grid::PinBlockages::default(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: vec![10],
             row_site_heights: Default::default(),
             has_hybrid_rows: false,
@@ -1213,6 +1271,49 @@ mod site_orientation_tests {
         let g = two_sites_one_row();
         assert_eq!(g.site_orient_at(0, 0, "ABSENT"), None);
         assert_eq!(g.site_orient_at(0, 1, "SINGLE"), None, "off the grid vertically");
+    }
+
+    /// The buckets answer as a scan of the whole list does: closed touching at a corner and across a
+    /// bucket border, coordinates below zero, a rectangle too wide for buckets, the pin's own net.
+    #[test]
+    fn the_bucketed_blockages_answer_as_the_whole_list_does() {
+        let mut v = 12345u64;
+        let mut next = |n: i32| {
+            v = v.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((v >> 33) % n as u64) as i32
+        };
+        let (mut b, mut list) = (crate::grid::PinBlockages::default(), Vec::new());
+        for i in 0..400 {
+            let (x, y) = (next(20_000) - 4_000, next(20_000) - 4_000);
+            let (w, h) = if i % 50 == 0 { (20_000, 20_000 + next(20_000)) } else { (next(300), next(1_500)) };
+            let r = ((x, y, x + w, y + h), ["VDD", "VSS"][i % 2].to_string());
+            b.push(r.clone());
+            list.push(r);
+        }
+        assert!(b.wide.len() == 8 && b.len() == 400);
+        // Small probes among the small rectangles only, then among all of them.
+        let small: Vec<_> = list.iter().filter(|(r, _)| r.2 - r.0 < 400).cloned().collect();
+        let mut s = crate::grid::PinBlockages::default();
+        small.iter().for_each(|r| s.push(r.clone()));
+        assert!(s.wide.is_empty());
+        for (b, list) in [(&b, &list), (&s, &small)] {
+            let (mut yes, mut no) = (0, 0);
+            for _ in 0..4_000 {
+                let (x, y) = (next(26_000) - 6_000, next(26_000) - 6_000);
+                let r = (x, y, x + next(60), y + next(60));
+                for net in ["", "VDD", "VSS"] {
+                    let want = list.iter().any(|(q, n)| n != net && crate::drc::rects_touch(*q, r));
+                    assert_eq!(b.touches_other_net(r, net), want, "{r:?} {net}");
+                    if want { yes += 1 } else { no += 1 }
+                }
+            }
+            assert!(yes > 500 && no > 500, "{yes} {no}");
+        }
+        let mut one = crate::grid::PinBlockages::default();
+        one.push(((1024, 1024, 2048, 2048), "VDD".to_string()));
+        assert!(one.touches_other_net((2048, 2048, 2100, 2100), "VSS"), "corner to corner");
+        assert!(one.touches_other_net((1000, 1000, 1024, 1024), ""), "from the bucket before");
+        assert!(!one.touches_other_net((2049, 2048, 2100, 2100), "VSS"));
     }
 
     // Rule (Grid::overlapsPinBlockage, upstream 102fa081cbd at 4155ac3): a pin may touch the
@@ -1248,7 +1349,7 @@ mod uniform_row_height_tests {
             core: (0, 0, 100, 100), site_width: 10, row_count: 1, row_site_count: 10,
             pixels: vec![vec![super::Pixel::default(); 10]],
             row_sites: vec![vec![]], row_y: vec![0, 10],
-            row_orient: vec!["R0".to_string()], blocked_layers_populated: false, pin_blockages: vec![Vec::new(); crate::drc::MAX_PIN_LEVEL as usize + 1],
+            row_orient: vec!["R0".to_string()], blocked_layers_populated: false, pin_blockages: vec![crate::grid::PinBlockages::default(); crate::drc::MAX_PIN_LEVEL as usize + 1],
             site_heights: hs,
             row_site_heights: Default::default(),
             has_hybrid_rows: false,
