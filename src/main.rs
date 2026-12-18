@@ -893,12 +893,8 @@ fn legalize(args: &[String]) -> ExitCode {
     ref_line_out("INFO", "DPL-0500", format!("Runtime: {:.2}s", started.elapsed().as_secs_f64()));
     let hpwl_after = vyges_dpl::report::odb_hpwl(&db);
     // The metrics line (ours, not the reference's): the analysis below as numbers.
-    let dbu = db.dbu_per_micron() as f64;
-    vyges_events::metric::metric("vyges-dpl", "detail_place", &[
-        ("cells", res.placed.len() as f64), ("moved", moved as f64),
-        ("failed", res.failures.len() as f64), ("displacement_total_um", disp.sum as f64 / dbu),
-        ("displacement_max_um", disp.max as f64 / dbu), ("hpwl_before_um", hpwl_before as f64 / dbu), ("hpwl_um", hpwl_after as f64 / dbu),
-    ]);
+    vyges_events::metric::metric("vyges-dpl", "detail_place", &vyges_dpl::report::detail_place_metrics(
+        res.placed.len(), moved, res.failures.len(), disp, hpwl_before, hpwl_after, db.dbu_per_micron() as i64));
     // `report_legalization_stats`, which the Tcl command runs after the placement.
     for l in vyges_dpl::report::legalization_stats(diamond, res.total_moves, disp, hpwl_before,
                                                    hpwl_after, db.dbu_per_micron() as i64) {

@@ -121,6 +121,17 @@ pub fn legalization_stats(diamond: bool, total_moves: i64, d: Displacement, hpwl
     ]
 }
 
+/// The detail placement metrics line (ours, not the reference's): the numbers of the analysis above, in microns,
+/// with the cell, move and failure counts. Stage `detail_place`.
+pub fn detail_place_metrics(cells: usize, moved: usize, failed: usize, d: Displacement, hpwl_before: i64, hpwl_after: i64, dbu: i64) -> Vec<(&'static str, f64)> {
+    let um = |v: i64| v as f64 / dbu as f64;
+    vec![
+        ("cells", cells as f64), ("moved", moved as f64), ("failed", failed as f64),
+        ("displacement_total_um", um(d.sum)), ("displacement_max_um", um(d.max)),
+        ("hpwl_before_um", um(hpwl_before)), ("hpwl_um", um(hpwl_after)),
+    ]
+}
+
 /// DPL-501, `reportLegalizationSummary` — the one line that stands in for the analysis under
 /// `-quiet` (the antenna repair's legalization). The delta is a signed one-decimal percent.
 pub fn legalization_summary(total_moves: i64, d: Displacement, hpwl_before: i64, hpwl_after: i64, dbu: i64) -> String {
@@ -133,6 +144,27 @@ pub fn legalization_summary(total_moves: i64, d: Displacement, hpwl_before: i64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The metrics line and the reference's analysis come from the same numbers: each displacement and HPWL value
+    /// of the line, shown to one decimal, is the analysis line's; the counts are passed through.
+    #[test]
+    fn the_metrics_line_agrees_with_the_legalization_analysis() {
+        let d = displacement([1500, 250, 0, 3330], 4);
+        let (before, after, dbu) = (1_234_567, 1_240_001, 1000);
+        let m = detail_place_metrics(4, 3, 1, d, before, after, dbu);
+        let get = |k: &str| m.iter().find(|x| x.0 == k).map(|x| x.1).unwrap();
+        let stats = legalization_stats(false, 3, d, before, after, dbu);
+        let shown = |label: &str| -> f64 {
+            let l = stats.iter().find(|l| l.starts_with(label)).unwrap();
+            l[label.len()..].split_whitespace().next().unwrap().parse().unwrap()
+        };
+        for (k, label) in [("displacement_total_um", "total displacement"), ("displacement_max_um", "max displacement"),
+                           ("hpwl_before_um", "original HPWL"), ("hpwl_um", "legalized HPWL")] {
+            assert_eq!(format!("{:.1}", get(k)).parse::<f64>().unwrap(), shown(label), "{k}");
+        }
+        assert_eq!((get("cells"), get("moved"), get("failed")), (4.0, 3.0, 1.0));
+        assert_eq!(get("displacement_total_um"), 5.08);
+    }
 
     fn inst(t: &str, s: &str, size: (i64, i64), bbox: (i64, i64, i64, i64)) -> Inst {
         Inst { master_type: t.into(), status: s.into(), size, bbox }
