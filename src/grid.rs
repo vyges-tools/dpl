@@ -1036,6 +1036,10 @@ impl Grid {
     }
 }
 
+#[cfg(kani)]
+#[path = "proofs/grid.rs"]
+mod proofs;
+
 #[cfg(test)]
 mod round_y_tests {
     /// Upstream `gridRoundY`: a tie between two row boundaries rounds UP; off the tie, the nearer.

@@ -121,8 +121,15 @@ fn div_floor(a: i64, b: i64) -> i64 {
     a / b
 }
 
+/// The smallest whole number not below `a / b`, for `b > 0`.
 fn div_ceil(a: i64, b: i64) -> i64 {
-    -(-a).div_euclid(b)
+    round_up(a, b, div_floor(a, b))
+}
+
+/// `q`, the quotient of `a / b` rounded toward zero, and one more when something above zero is left over. Apart from the
+/// division so that Kani can prove each for every `i32`.
+fn round_up(a: i64, b: i64, q: i64) -> i64 {
+    q + i64::from(q * b < a)
 }
 
 fn is_supply(sig: &str) -> bool {
@@ -342,6 +349,10 @@ fn spacing(db: &Db, layer: &str, cut: bool, fixed: (i32, i32), cell: (i32, i32))
     let c = db.layer_find_tw_spacing(layer, fw, cw, len).unwrap_or(0);
     a.max(b).max(c)
 }
+
+#[cfg(kani)]
+#[path = "proofs/supplyvias.rs"]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
